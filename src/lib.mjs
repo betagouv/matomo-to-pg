@@ -6,6 +6,7 @@
  */
 
 const BATCH_ROWS = 500;
+const ACTION_BATCH = 1000;
 
 /**
  * Get the maximum value of a column in a table
@@ -103,25 +104,40 @@ export const fetchValidActionIds = async (
   idsite,
   log = console.log,
 ) => {
+  const validActions = new Set();
+  /** @type {string} */
+  let lastIdlinkVa = "0";
+  let totalFetched = 0;
+
   log(" - fetching valid action IDs...");
 
-  const rows = await targetDB
-    .selectFrom("matomo.matomo_log_link_visit_action")
-    .select(["idaction_name", "idaction_url"])
-    .distinct()
-    .where("idsite", "=", idsite)
-    .where("server_time", ">=", new Date("2026-01-01"))
-    .execute();
+  while (true) {
+    const batch = await targetDB
+      .selectFrom("matomo.matomo_log_link_visit_action")
+      .select(["idlink_va", "idaction_name", "idaction_url"])
+      .where("idsite", "=", idsite)
+      .where("server_time", ">=", new Date("2026-01-01"))
+      .where("idlink_va", ">", lastIdlinkVa)
+      .orderBy("idlink_va")
+      .limit(ACTION_BATCH)
+      .execute();
 
-  // Matomo reuses an existing idaction when a page is visited again, so a
-  // new visit can reference an id far below the target's current max.
-  // 0 means "no action" and has no row in matomo_log_action.
-  const validActions = new Set();
-  for (const r of rows) {
-    if ((r.idaction_name ?? 0) > 0) validActions.add(r.idaction_name);
-    if ((r.idaction_url ?? 0) > 0) validActions.add(r.idaction_url);
+    if (batch.length === 0) break;
+
+    lastIdlinkVa = batch[batch.length - 1].idlink_va;
+    totalFetched += batch.length;
+
+    // Matomo reuses an existing idaction when a page is visited again, so a
+    // new visit can reference an id far below the target's current max.
+    // 0 means "no action" and has no row in matomo_log_action.
+    for (const r of batch) {
+      if ((r.idaction_name ?? 0) > 0) validActions.add(r.idaction_name);
+      if ((r.idaction_url ?? 0) > 0) validActions.add(r.idaction_url);
+    }
   }
-  log(` - ${validActions.size} unique actions referenced`);
+  log(
+    ` - fetched ${totalFetched} rows, ${validActions.size} unique actions referenced`,
+  );
 
   return validActions;
 };

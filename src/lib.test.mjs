@@ -250,7 +250,7 @@ describe("fetchValidActionIds", () => {
     assert.strictEqual(result.size, 0);
   });
 
-  it("should read distinct action columns from the target link visit actions", async () => {
+  it("should read the target link visit actions with idsite and date filters", async () => {
     const targetDB = createMockDB({ selectResults: [[]] });
     await fetchValidActionIds(targetDB, 42, () => {});
 
@@ -258,23 +258,65 @@ describe("fetchValidActionIds", () => {
       "matomo.matomo_log_link_visit_action",
     ]);
     assert.deepStrictEqual(targetDB._calls.select, [
-      ["idaction_name", "idaction_url"],
+      ["idlink_va", "idaction_name", "idaction_url"],
     ]);
-    assert.deepStrictEqual(targetDB._calls.distinct, [true]);
     assert.deepStrictEqual(targetDB._calls.where[0], ["idsite", "=", 42]);
     assert.strictEqual(targetDB._calls.where[1][0], "server_time");
     assert.strictEqual(targetDB._calls.where[1][1], ">=");
-    assert.strictEqual(targetDB._calls.where.length, 2);
   });
 
-  it("should collect unique action IDs", async () => {
+  it("should not filter candidates on an action id threshold", async () => {
+    const targetDB = createMockDB({ selectResults: [[]] });
+    await fetchValidActionIds(targetDB, 1, () => {});
+
+    const actionWheres = targetDB._calls.where.filter(
+      (w) => typeof w[0] === "function" || String(w[0]).startsWith("idaction"),
+    );
+    assert.deepStrictEqual(actionWheres, []);
+  });
+
+  it("should use cursor-based pagination on idlink_va", async () => {
+    const targetDB = createMockDB({ selectResults: [[]] });
+    await fetchValidActionIds(targetDB, 1, () => {});
+
+    assert.deepStrictEqual(targetDB._calls.limit, [1000]);
+    assert.deepStrictEqual(targetDB._calls.offset, []);
+    assert.deepStrictEqual(targetDB._calls.orderBy, ["idlink_va"]);
+    const cursorWhere = targetDB._calls.where.find((w) => w[0] === "idlink_va");
+    assert.deepStrictEqual(cursorWhere, ["idlink_va", ">", "0"]);
+  });
+
+  it("should advance cursor using last idlink_va of each batch", async () => {
     const targetDB = createMockDB({
       selectResults: [
         [
-          { idaction_name: 1, idaction_url: 2 },
-          { idaction_name: 1, idaction_url: 3 },
-          { idaction_name: null, idaction_url: 4 },
+          { idlink_va: "10", idaction_name: 1, idaction_url: 2 },
+          { idlink_va: "20", idaction_name: 3, idaction_url: 4 },
         ],
+        [],
+      ],
+    });
+
+    await fetchValidActionIds(targetDB, 1, () => {});
+
+    const cursorWheres = targetDB._calls.where.filter(
+      (w) => w[0] === "idlink_va",
+    );
+    assert.deepStrictEqual(cursorWheres, [
+      ["idlink_va", ">", "0"],
+      ["idlink_va", ">", "20"],
+    ]);
+  });
+
+  it("should collect unique action IDs across batches", async () => {
+    const targetDB = createMockDB({
+      selectResults: [
+        [
+          { idlink_va: 1, idaction_name: 1, idaction_url: 2 },
+          { idlink_va: 2, idaction_name: 1, idaction_url: 3 },
+        ],
+        [{ idlink_va: 3, idaction_name: null, idaction_url: 4 }],
+        [],
       ],
     });
 
@@ -287,9 +329,10 @@ describe("fetchValidActionIds", () => {
     const targetDB = createMockDB({
       selectResults: [
         [
-          { idaction_name: 5, idaction_url: 3 },
-          { idaction_name: 1000, idaction_url: 1001 },
+          { idlink_va: 900, idaction_name: 5, idaction_url: 3 },
+          { idlink_va: 901, idaction_name: 1000, idaction_url: 1001 },
         ],
+        [],
       ],
     });
 
@@ -302,9 +345,10 @@ describe("fetchValidActionIds", () => {
     const targetDB = createMockDB({
       selectResults: [
         [
-          { idaction_name: 0, idaction_url: 7 },
-          { idaction_name: null, idaction_url: 0 },
+          { idlink_va: 1, idaction_name: 0, idaction_url: 7 },
+          { idlink_va: 2, idaction_name: null, idaction_url: 0 },
         ],
+        [],
       ],
     });
 
