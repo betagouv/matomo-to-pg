@@ -92,37 +92,31 @@ export const copyTableBatch = async ({
 };
 
 /**
- * Fetch valid action IDs for a site
- * @param {SourceDB} sourceDB
+ * Fetch the action IDs referenced by a site's visit actions already copied to
+ * the target, so the source is only read by primary key afterwards.
+ * @param {TargetDB} targetDB
  * @param {number} idsite
- * @param {number} [lastActionId]
  * @param {(msg: string) => void} [log]
  * @returns {Promise<Set<number>>}
  */
 export const fetchValidActionIds = async (
-  sourceDB,
+  targetDB,
   idsite,
-  lastActionId = 0,
   log = console.log,
 ) => {
   const validActions = new Set();
-  let lastIdlinkVa = 0;
+  /** @type {string} */
+  let lastIdlinkVa = "0";
   let totalFetched = 0;
 
   log(" - fetching valid action IDs...");
 
   while (true) {
-    const batch = await sourceDB
-      .selectFrom("matomo_log_link_visit_action")
+    const batch = await targetDB
+      .selectFrom("matomo.matomo_log_link_visit_action")
       .select(["idlink_va", "idaction_name", "idaction_url"])
       .where("idsite", "=", idsite)
       .where("server_time", ">=", new Date("2026-01-01"))
-      .where(({ eb }) =>
-        eb.or([
-          eb("idaction_name", ">", lastActionId),
-          eb("idaction_url", ">", lastActionId),
-        ]),
-      )
       .where("idlink_va", ">", lastIdlinkVa)
       .orderBy("idlink_va")
       .limit(ACTION_BATCH)
@@ -133,83 +127,88 @@ export const fetchValidActionIds = async (
     lastIdlinkVa = batch[batch.length - 1].idlink_va;
     totalFetched += batch.length;
 
+    // Matomo reuses an existing idaction when a page is visited again, so a
+    // new visit can reference an id far below the target's current max.
+    // 0 means "no action" and has no row in matomo_log_action.
     for (const r of batch) {
-      if (r.idaction_name !== null && r.idaction_name > lastActionId)
-        validActions.add(r.idaction_name);
-      if (r.idaction_url !== null && r.idaction_url > lastActionId)
-        validActions.add(r.idaction_url);
+      if ((r.idaction_name ?? 0) > 0) validActions.add(r.idaction_name);
+      if ((r.idaction_url ?? 0) > 0) validActions.add(r.idaction_url);
     }
-    log(` - fetched ${totalFetched} rows, ${validActions.size} unique actions`);
   }
+  log(
+    ` - fetched ${totalFetched} rows, ${validActions.size} unique actions referenced`,
+  );
 
   return validActions;
 };
 
 /**
- * Copy actions from source to target
+ * Copy the given actions that are missing from the target
  * @param {object} options
  * @param {SourceDB} options.sourceDB
  * @param {TargetDB} options.targetDB
  * @param {Set<number>} options.validActions
- * @param {number} options.lastActionId
  * @param {(msg: string) => void} [options.log]
- * @returns {Promise<number>} The last action ID processed
+ * @returns {Promise<number>} The number of actions inserted
  */
 export const copyActions = async ({
   sourceDB,
   targetDB,
   validActions,
-  lastActionId,
   log = console.log,
 }) => {
   const chunkSize = 5000;
-  let chunkIndex = 0;
-  let currentLastId = lastActionId;
+  const validActionsArray = Array.from(validActions).sort((a, b) => a - b);
+  let inserted = 0;
 
-  const validActionsArray = Array.from(validActions)
-    .filter((id) => id > lastActionId)
-    .sort((a, b) => a - b);
+  log(` - total unique actions to check: ${validActionsArray.length}`);
 
-  log(` - total unique actions to process: ${validActionsArray.length}`);
+  for (
+    let chunkIndex = 0;
+    chunkIndex < validActionsArray.length;
+    chunkIndex += chunkSize
+  ) {
+    const chunk = validActionsArray.slice(chunkIndex, chunkIndex + chunkSize);
+    const processed = Math.min(chunkIndex + chunkSize, validActionsArray.length);
 
-  let hasRows = true;
-  while (hasRows) {
-    const actionsToProcess = validActionsArray.slice(
-      chunkIndex,
-      chunkIndex + chunkSize,
-    );
+    const existingRows = await targetDB
+      .selectFrom("matomo.matomo_log_action")
+      .select("idaction")
+      .where("idaction", "in", chunk)
+      .execute();
+    const existing = new Set(existingRows.map((r) => Number(r.idaction)));
+    const missing = chunk.filter((id) => !existing.has(id));
 
-    if (actionsToProcess.length === 0) {
-      log("nothing to copy");
-      hasRows = false;
+    if (missing.length === 0) {
+      log(` - nothing missing (${processed}/${validActionsArray.length})`);
       continue;
     }
 
     const sourceRows = await sourceDB
       .selectFrom("matomo_log_action")
       .selectAll()
-      .where(({ eb }) => eb("idaction", "in", actionsToProcess))
+      .where("idaction", "in", missing)
       .orderBy("idaction")
       .execute();
 
-    chunkIndex += chunkSize;
-
     if (sourceRows.length === 0) {
-      log(` - chunk had no matching actions, continuing...`);
+      log(` - ${missing.length} missing actions not found in source`);
       continue;
     }
 
-    currentLastId = sourceRows[sourceRows.length - 1].idaction;
     const insertion = await targetDB
       .insertInto("matomo.matomo_log_action")
       .values(sourceRows)
+      .onConflict((oc) => oc.column("idaction").doNothing())
       .executeTakeFirst();
+    inserted += Number(insertion.numInsertedOrUpdatedRows ?? 0);
     log(
-      ` - inserted ${insertion.numInsertedOrUpdatedRows} (processed ${Math.min(chunkIndex, validActionsArray.length)}/${validActionsArray.length})`,
+      ` - inserted ${insertion.numInsertedOrUpdatedRows} (${processed}/${validActionsArray.length})`,
     );
   }
 
-  return currentLastId;
+  if (inserted === 0) log("nothing to copy");
+  return inserted;
 };
 
 /**
@@ -244,12 +243,6 @@ export const importSite = async ({
     "idlink_va",
     idsite,
   );
-  let lastActionId = await getMaxValue(
-    targetDB,
-    "matomo.matomo_log_action",
-    "idaction",
-  );
-
   // Copy visits
   lastVisitId = await copyTableBatch({
     sourceDB,
@@ -290,18 +283,12 @@ export const importSite = async ({
   log("\n");
 
   // Copy actions
-  log(`copy matomo_log_action from ${lastActionId}...`);
-  const validActions = await fetchValidActionIds(
-    sourceDB,
-    idsite,
-    lastActionId,
-    log,
-  );
+  log("copy matomo_log_action...");
+  const validActions = await fetchValidActionIds(targetDB, idsite, log);
   await copyActions({
     sourceDB,
     targetDB,
     validActions,
-    lastActionId,
     log,
   });
 
