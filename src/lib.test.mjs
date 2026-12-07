@@ -32,6 +32,7 @@ const createMockDB = ({
     distinct: [],
     insertInto: [],
     values: [],
+    onConflict: [],
   };
 
   let executeCallIndex = 0;
@@ -76,6 +77,10 @@ const createMockDB = ({
       },
       values: (rows) => {
         calls.values.push(rows);
+        return chain;
+      },
+      onConflict: (fn) => {
+        calls.onConflict.push(fn);
         return chain;
       },
       executeTakeFirst: async () => {
@@ -239,113 +244,73 @@ describe("copyTableBatch", () => {
 
 describe("fetchValidActionIds", () => {
   it("should return empty set when no actions found", async () => {
-    const sourceDB = createMockDB({ selectResults: [[]] });
-    const result = await fetchValidActionIds(sourceDB, 1, 0, () => {});
+    const targetDB = createMockDB({ selectResults: [[]] });
+    const result = await fetchValidActionIds(targetDB, 1, () => {});
 
     assert.strictEqual(result.size, 0);
   });
 
-  it("should query matomo_log_link_visit_action with correct columns", async () => {
-    const sourceDB = createMockDB({ selectResults: [[]] });
-    await fetchValidActionIds(sourceDB, 1, 0, () => {});
+  it("should read distinct action columns from the target link visit actions", async () => {
+    const targetDB = createMockDB({ selectResults: [[]] });
+    await fetchValidActionIds(targetDB, 42, () => {});
 
-    assert.deepStrictEqual(sourceDB._calls.selectFrom, [
-      "matomo_log_link_visit_action",
+    assert.deepStrictEqual(targetDB._calls.selectFrom, [
+      "matomo.matomo_log_link_visit_action",
     ]);
-    assert.strictEqual(sourceDB._calls.select.length, 1);
-    assert.deepStrictEqual(sourceDB._calls.select[0], [
-      "idlink_va",
-      "idaction_name",
-      "idaction_url",
+    assert.deepStrictEqual(targetDB._calls.select, [
+      ["idaction_name", "idaction_url"],
     ]);
-    assert.deepStrictEqual(sourceDB._calls.distinct, []); // no distinct
+    assert.deepStrictEqual(targetDB._calls.distinct, [true]);
+    assert.deepStrictEqual(targetDB._calls.where[0], ["idsite", "=", 42]);
+    assert.strictEqual(targetDB._calls.where[1][0], "server_time");
+    assert.strictEqual(targetDB._calls.where[1][1], ">=");
+    assert.strictEqual(targetDB._calls.where.length, 2);
   });
 
-  it("should apply idsite and date filters", async () => {
-    const sourceDB = createMockDB({ selectResults: [[]] });
-    await fetchValidActionIds(sourceDB, 42, 0, () => {});
-
-    // Check idsite filter
-    assert.deepStrictEqual(sourceDB._calls.where[0], ["idsite", "=", 42]);
-    // Check date filter (second where call)
-    assert.strictEqual(sourceDB._calls.where[1][0], "server_time");
-    assert.strictEqual(sourceDB._calls.where[1][1], ">=");
-  });
-
-  it("should use cursor-based pagination on idlink_va", async () => {
-    const sourceDB = createMockDB({ selectResults: [[]] });
-    await fetchValidActionIds(sourceDB, 1, 0, () => {});
-
-    assert.deepStrictEqual(sourceDB._calls.limit, [1000]);
-    assert.deepStrictEqual(sourceDB._calls.offset, []); // no offset
-    assert.deepStrictEqual(sourceDB._calls.orderBy, ["idlink_va"]);
-    // cursor where: idlink_va > 0
-    const cursorWhere = sourceDB._calls.where.find(
-      (w) => Array.isArray(w) && w[0] === "idlink_va",
-    );
-    assert.deepStrictEqual(cursorWhere, ["idlink_va", ">", 0]);
-  });
-
-  it("should advance cursor using last idlink_va of each batch", async () => {
-    const sourceDB = createMockDB({
+  it("should collect unique action IDs", async () => {
+    const targetDB = createMockDB({
       selectResults: [
         [
-          { idlink_va: 10, idaction_name: 1, idaction_url: 2 },
-          { idlink_va: 20, idaction_name: 3, idaction_url: 4 },
+          { idaction_name: 1, idaction_url: 2 },
+          { idaction_name: 1, idaction_url: 3 },
+          { idaction_name: null, idaction_url: 4 },
         ],
-        [], // End pagination
       ],
     });
 
-    await fetchValidActionIds(sourceDB, 1, 0, () => {});
+    const result = await fetchValidActionIds(targetDB, 1, () => {});
 
-    // Second call should use cursor idlink_va > 20
-    const cursorWheres = sourceDB._calls.where.filter(
-      (w) => Array.isArray(w) && w[0] === "idlink_va",
-    );
-    assert.deepStrictEqual(cursorWheres[0], ["idlink_va", ">", 0]);
-    assert.deepStrictEqual(cursorWheres[1], ["idlink_va", ">", 20]);
+    assert.deepStrictEqual([...result].sort((a, b) => a - b), [1, 2, 3, 4]);
   });
 
-  it("should collect unique action IDs from multiple batches", async () => {
-    const sourceDB = createMockDB({
+  it("should keep old action IDs reused by new visits", async () => {
+    const targetDB = createMockDB({
       selectResults: [
         [
-          { idlink_va: 1, idaction_name: 1, idaction_url: 2 },
-          { idlink_va: 2, idaction_name: 1, idaction_url: 3 },
-          { idlink_va: 3, idaction_name: null, idaction_url: 4 },
+          { idaction_name: 5, idaction_url: 3 },
+          { idaction_name: 1000, idaction_url: 1001 },
         ],
-        [], // End pagination
       ],
     });
 
-    const result = await fetchValidActionIds(sourceDB, 1, 0, () => {});
+    const result = await fetchValidActionIds(targetDB, 1, () => {});
 
-    assert.strictEqual(result.size, 4);
-    assert.ok(result.has(1));
-    assert.ok(result.has(2));
-    assert.ok(result.has(3));
-    assert.ok(result.has(4));
+    assert.deepStrictEqual([...result].sort((a, b) => a - b), [3, 5, 1000, 1001]);
   });
 
-  it("should only collect action IDs greater than lastActionId", async () => {
-    const sourceDB = createMockDB({
+  it("should ignore null and 0 action IDs", async () => {
+    const targetDB = createMockDB({
       selectResults: [
         [
-          { idlink_va: 1, idaction_name: 5, idaction_url: 10 },
-          { idlink_va: 2, idaction_name: 3, idaction_url: 15 },
+          { idaction_name: 0, idaction_url: 7 },
+          { idaction_name: null, idaction_url: 0 },
         ],
-        [],
       ],
     });
 
-    const result = await fetchValidActionIds(sourceDB, 1, 8, () => {});
+    const result = await fetchValidActionIds(targetDB, 1, () => {});
 
-    assert.strictEqual(result.size, 2);
-    assert.ok(result.has(10));
-    assert.ok(result.has(15));
-    assert.ok(!result.has(5));
-    assert.ok(!result.has(3));
+    assert.deepStrictEqual([...result], [7]);
   });
 });
 
@@ -354,89 +319,87 @@ describe("copyActions", () => {
     const sourceDB = createMockDB();
     const targetDB = createMockDB();
 
-    await copyActions({
+    const inserted = await copyActions({
       sourceDB,
       targetDB,
       validActions: new Set(),
-      lastActionId: 0,
       log: () => {},
     });
 
-    // No queries should be made
+    assert.strictEqual(inserted, 0);
     assert.deepStrictEqual(sourceDB._calls.selectFrom, []);
+    assert.deepStrictEqual(targetDB._calls.selectFrom, []);
   });
 
-  it("should filter out already processed actions", async () => {
-    const sourceDB = createMockDB({ selectResults: [[]] });
-    const targetDB = createMockDB();
+  it("should not read the source when every action already exists", async () => {
+    const sourceDB = createMockDB();
+    const targetDB = createMockDB({
+      selectResults: [[{ idaction: 1 }, { idaction: 2 }, { idaction: 3 }]],
+    });
 
-    await copyActions({
+    const inserted = await copyActions({
       sourceDB,
       targetDB,
       validActions: new Set([1, 2, 3]),
-      lastActionId: 10, // All actions are <= 10
       log: () => {},
     });
 
-    // No source queries because all actions filtered out
+    assert.strictEqual(inserted, 0);
+    assert.deepStrictEqual(targetDB._calls.selectFrom, [
+      "matomo.matomo_log_action",
+    ]);
     assert.deepStrictEqual(sourceDB._calls.selectFrom, []);
+    assert.deepStrictEqual(targetDB._calls.insertInto, []);
   });
 
-  it("should query matomo_log_action with action IDs", async () => {
+  it("should copy only missing actions, including ids below the target max", async () => {
     const sourceDB = createMockDB({
-      selectResults: [
-        [{ idaction: 15 }, { idaction: 20 }],
-        [], // End loop
-      ],
+      selectResults: [[{ idaction: 3 }, { idaction: 1001 }]],
     });
     const targetDB = createMockDB({
-      insertResult: { numInsertedOrUpdatedRows: 2 },
+      selectResults: [[{ idaction: "5" }, { idaction: "1000" }]],
+      insertResult: { numInsertedOrUpdatedRows: 2n },
     });
 
-    await copyActions({
+    const inserted = await copyActions({
       sourceDB,
       targetDB,
-      validActions: new Set([15, 20, 25]),
-      lastActionId: 10,
+      validActions: new Set([1001, 5, 3, 1000]),
       log: () => {},
     });
 
+    assert.strictEqual(inserted, 2);
     assert.deepStrictEqual(sourceDB._calls.selectFrom, ["matomo_log_action"]);
-    assert.deepStrictEqual(sourceDB._calls.selectAll, [true]);
+    assert.deepStrictEqual(sourceDB._calls.where, [["idaction", "in", [3, 1001]]]);
     assert.deepStrictEqual(sourceDB._calls.orderBy, ["idaction"]);
-  });
-
-  it("should insert into matomo.matomo_log_action and return last ID", async () => {
-    const sourceDB = createMockDB({
-      selectResults: [
-        [{ idaction: 15 }, { idaction: 20 }],
-        [], // End loop
-      ],
-    });
-    const targetDB = createMockDB({
-      insertResult: { numInsertedOrUpdatedRows: 2 },
-    });
-
-    const lastId = await copyActions({
-      sourceDB,
-      targetDB,
-      validActions: new Set([15, 20]),
-      lastActionId: 10,
-      log: () => {},
-    });
-
-    assert.strictEqual(lastId, 20);
     assert.deepStrictEqual(targetDB._calls.insertInto, [
       "matomo.matomo_log_action",
     ]);
     assert.deepStrictEqual(targetDB._calls.values, [
-      [{ idaction: 15 }, { idaction: 20 }],
+      [{ idaction: 3 }, { idaction: 1001 }],
     ]);
+    assert.strictEqual(targetDB._calls.onConflict.length, 1);
+  });
+
+  it("should check existence chunk by chunk", async () => {
+    const ids = Array.from({ length: 5001 }, (_, i) => i + 1);
+    const sourceDB = createMockDB({ selectResults: [[], []] });
+    const targetDB = createMockDB({ selectResults: [[], []] });
+
+    await copyActions({
+      sourceDB,
+      targetDB,
+      validActions: new Set(ids),
+      log: () => {},
+    });
+
+    const targetIn = targetDB._calls.where.map((w) => w[2].length);
+    assert.deepStrictEqual(targetIn, [5000, 1]);
   });
 });
 
 describe("importSite", () => {
-  it("should query all four tables for max values", async () => {
+  it("should read max values, then action IDs from the target", async () => {
     const sourceDB = createMockDB({ selectResults: [[]] });
     const targetDB = createMockDB({ executeTakeFirstResult: { value: "0" } });
 
@@ -447,12 +410,12 @@ describe("importSite", () => {
       log: () => {},
     });
 
-    // getMaxValue is called 4 times on targetDB
+    // 3 getMaxValue calls, then the action IDs are read from the copied visit actions
     assert.deepStrictEqual(targetDB._calls.selectFrom, [
       "matomo.matomo_log_visit",
       "matomo.matomo_log_conversion",
       "matomo.matomo_log_link_visit_action",
-      "matomo.matomo_log_action",
+      "matomo.matomo_log_link_visit_action",
     ]);
   });
 
