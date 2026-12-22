@@ -5,7 +5,7 @@
   "license": "Apache-2.0",
   "dependencies": {
     "kysely": "^0.29.9",
-    "mysql2": "^3.24.6",
+    "mysql2": "^3.25.0",
     "pg": "^8.23.1"
   },
   "engines": {
